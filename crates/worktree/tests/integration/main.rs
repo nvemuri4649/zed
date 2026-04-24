@@ -3727,6 +3727,55 @@ async fn test_refresh_entries_for_paths_creates_ancestors(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+async fn test_rescan_directory_refreshes_stale_root(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        "/root",
+        json!({
+            "existing.txt": "content",
+        }),
+    )
+    .await;
+
+    let tree = Worktree::local(
+        Path::new("/root"),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .expect("failed to create worktree");
+
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+
+    fs.pause_events();
+    fs.create_file(Path::new("/root/generated.txt"), Default::default())
+        .await
+        .expect("failed to create file");
+    fs.clear_buffered_events();
+    cx.run_until_parked();
+
+    tree.read_with(cx, |tree, _| {
+        assert!(tree.entry_for_path(rel_path("generated.txt")).is_none());
+    });
+
+    tree.update(cx, |tree, cx| {
+        tree.rescan_directory(Arc::from(RelPath::empty()), cx)
+    })
+    .await
+    .expect("failed to rescan worktree");
+
+    tree.read_with(cx, |tree, _| {
+        assert!(tree.entry_for_path(rel_path("generated.txt")).is_some());
+    });
+}
+
+#[gpui::test]
 async fn test_single_file_worktree_deleted(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.background_executor.clone());

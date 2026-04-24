@@ -308,6 +308,8 @@ actions!(
         ResetOpenDocksSize,
         /// Reloads the application
         Reload,
+        /// Rescans all top-level worktrees in the project from the file system.
+        RescanWorktrees,
         /// Formats and saves the current file, regardless of the format_on_save setting.
         FormatAndSave,
         /// Saves the current file with a new name.
@@ -3151,6 +3153,21 @@ impl Workspace {
             for future in futures {
                 future.await;
             }
+        }
+    }
+
+    fn rescan_worktrees(
+        &mut self,
+        _: &RescanWorktrees,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for worktree in self.worktrees(cx).collect::<Vec<_>>() {
+            worktree
+                .update(cx, |worktree, cx| {
+                    worktree.rescan_directory(Arc::from(RelPath::empty()), cx)
+                })
+                .detach_and_prompt_err("Failed to rescan worktree", window, cx, |_, _, _| None);
         }
     }
 
@@ -7070,6 +7087,7 @@ impl Workspace {
             .on_action(cx.listener(Self::save_all))
             .on_action(cx.listener(Self::send_keystrokes))
             .on_action(cx.listener(Self::add_folder_to_project))
+            .on_action(cx.listener(Self::rescan_worktrees))
             .on_action(cx.listener(Self::follow_next_collaborator))
             .on_action(cx.listener(Self::activate_pane_at_index))
             .on_action(cx.listener(Self::move_item_to_pane_at_index))

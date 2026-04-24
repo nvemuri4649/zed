@@ -129,6 +129,7 @@ pub struct LocalWorktree {
     snapshot: LocalSnapshot,
     scan_requests_tx: channel::Sender<ScanRequest>,
     path_prefixes_to_scan_tx: channel::Sender<PathPrefixScanRequest>,
+    rescan_requests_tx: channel::Sender<RescanRequest>,
     is_scanning: (watch::Sender<bool>, watch::Receiver<bool>),
     snapshot_subscriptions: VecDeque<(usize, oneshot::Sender<()>)>,
     _background_scanner_tasks: Vec<Task<()>>,
@@ -149,6 +150,11 @@ pub struct PathPrefixScanRequest {
 
 struct ScanRequest {
     relative_paths: Vec<Arc<RelPath>>,
+    done: SmallVec<[barrier::Sender; 1]>,
+}
+
+struct RescanRequest {
+    relative_path: Arc<RelPath>,
     done: SmallVec<[barrier::Sender; 1]>,
 }
 
@@ -485,6 +491,7 @@ impl Worktree {
 
             let (scan_requests_tx, scan_requests_rx) = channel::unbounded();
             let (path_prefixes_to_scan_tx, path_prefixes_to_scan_rx) = channel::unbounded();
+            let (rescan_requests_tx, rescan_requests_rx) = channel::unbounded();
             let mut worktree = LocalWorktree {
                 share_private_files,
                 next_entry_id,
@@ -494,6 +501,7 @@ impl Worktree {
                 update_observer: None,
                 scan_requests_tx,
                 path_prefixes_to_scan_tx,
+                rescan_requests_tx,
                 _background_scanner_tasks: Vec::new(),
                 fs,
                 fs_case_sensitive,
@@ -501,7 +509,12 @@ impl Worktree {
                 settings,
                 scanning_enabled,
             };
-            worktree.start_background_scanner(scan_requests_rx, path_prefixes_to_scan_rx, cx);
+            worktree.start_background_scanner(
+                scan_requests_rx,
+                path_prefixes_to_scan_rx,
+                rescan_requests_rx,
+                cx,
+            );
             Worktree::Local(worktree)
         }))
     }
@@ -988,6 +1001,41 @@ impl Worktree {
         }
     }
 
+    pub fn rescan_directory(
+        &mut self,
+        path: Arc<RelPath>,
+        cx: &Context<Worktree>,
+    ) -> Task<Result<()>> {
+        match self {
+            Worktree::Local(this) => {
+                let mut done = this.rescan_directory(path);
+                cx.background_spawn(async move {
+                    done.next().await;
+                    Ok(())
+                })
+            }
+            Worktree::Remote(this) => {
+                let response = this.client.request(proto::RescanDirectory {
+                    project_id: this.project_id,
+                    worktree_id: this.id().to_proto(),
+                    path: path.as_ref().to_proto(),
+                });
+                cx.spawn(async move |this, cx| {
+                    let response = response.await?;
+                    let scan_id = response.worktree_scan_id as usize;
+                    let wait_for_snapshot = this
+                        .update(cx, |this, _| {
+                            this.as_remote_mut()
+                                .map(|this| this.wait_for_snapshot(scan_id))
+                        })?
+                        .context("worktree is not remote")?;
+                    wait_for_snapshot.await?;
+                    Ok(())
+                })
+            }
+        }
+    }
+
     pub async fn handle_create_entry(
         this: Entity<Self>,
         request: proto::CreateProjectEntry,
@@ -1070,6 +1118,21 @@ impl Worktree {
         })
     }
 
+    pub async fn handle_rescan_directory(
+        this: Entity<Self>,
+        request: proto::RescanDirectory,
+        mut cx: AsyncApp,
+    ) -> Result<proto::RescanDirectoryResponse> {
+        let path = RelPath::from_proto(&request.path)
+            .with_context(|| format!("received invalid relative path {:?}", request.path))?;
+        let task = this.update(&mut cx, |this, cx| this.rescan_directory(path, cx));
+        task.await?;
+        let scan_id = this.read_with(&cx, |this, _| this.scan_id());
+        Ok(proto::RescanDirectoryResponse {
+            worktree_scan_id: scan_id as u64,
+        })
+    }
+
     pub fn is_single_file(&self) -> bool {
         self.root_dir().is_none()
     }
@@ -1121,10 +1184,17 @@ impl LocalWorktree {
     fn restart_background_scanners(&mut self, cx: &Context<Worktree>) {
         let (scan_requests_tx, scan_requests_rx) = channel::unbounded();
         let (path_prefixes_to_scan_tx, path_prefixes_to_scan_rx) = channel::unbounded();
+        let (rescan_requests_tx, rescan_requests_rx) = channel::unbounded();
         self.scan_requests_tx = scan_requests_tx;
         self.path_prefixes_to_scan_tx = path_prefixes_to_scan_tx;
+        self.rescan_requests_tx = rescan_requests_tx;
 
-        self.start_background_scanner(scan_requests_rx, path_prefixes_to_scan_rx, cx);
+        self.start_background_scanner(
+            scan_requests_rx,
+            path_prefixes_to_scan_rx,
+            rescan_requests_rx,
+            cx,
+        );
         let always_included_entries = mem::take(&mut self.snapshot.always_included_entries);
         log::debug!(
             "refreshing entries for the following always included paths: {:?}",
@@ -1140,6 +1210,7 @@ impl LocalWorktree {
         &mut self,
         scan_requests_rx: channel::Receiver<ScanRequest>,
         path_prefixes_to_scan_rx: channel::Receiver<PathPrefixScanRequest>,
+        rescan_requests_rx: channel::Receiver<RescanRequest>,
         cx: &Context<Worktree>,
     ) {
         let snapshot = self.snapshot();
@@ -1168,6 +1239,7 @@ impl LocalWorktree {
                     executor: background,
                     scan_requests_rx,
                     path_prefixes_to_scan_rx,
+                    rescan_requests_rx,
                     next_entry_id,
                     state: async_lock::Mutex::new(BackgroundScannerState {
                         prev_snapshot: snapshot.snapshot.clone(),
@@ -1921,6 +1993,21 @@ impl LocalWorktree {
                 done: smallvec![tx],
             })
             .ok();
+        rx
+    }
+
+    pub fn rescan_directory(&self, path: Arc<RelPath>) -> barrier::Receiver {
+        let (tx, rx) = barrier::channel();
+        if self
+            .rescan_requests_tx
+            .try_send(RescanRequest {
+                relative_path: path,
+                done: smallvec![tx],
+            })
+            .is_err()
+        {
+            log::error!("failed to request worktree directory rescan");
+        }
         rx
     }
 
@@ -3931,6 +4018,7 @@ struct BackgroundScanner {
     executor: BackgroundExecutor,
     scan_requests_rx: channel::Receiver<ScanRequest>,
     path_prefixes_to_scan_rx: channel::Receiver<PathPrefixScanRequest>,
+    rescan_requests_rx: channel::Receiver<RescanRequest>,
     next_entry_id: Arc<AtomicUsize>,
     phase: BackgroundScannerPhase,
     watcher: Arc<dyn Watcher>,
@@ -4134,6 +4222,21 @@ impl BackgroundScanner {
                             .await;
                         }
                     }
+                    self.send_status_update(false, request.done, &[]).await;
+                }
+
+                rescan_request = self.rescan_requests_rx.recv().fuse() => {
+                    let Ok(request) = rescan_request else { break };
+                    let abs_path = {
+                        let state = self.state.lock().await;
+                        state.snapshot.absolutize(&request.relative_path)
+                    };
+
+                    self.process_events(vec![PathEvent {
+                        path: abs_path,
+                        kind: Some(fs::PathEventKind::Rescan),
+                    }])
+                    .await;
                     self.send_status_update(false, request.done, &[]).await;
                 }
 
